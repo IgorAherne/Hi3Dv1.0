@@ -1,8 +1,10 @@
-"""Int8 Q.K^T, fp16 P.V self-attention for head size 96 (Triton), for ``sparc3d.nn.accel.self_attention``.
+"""Int8 Q.K^T, fp16 P.V attention for head size 96 (Triton), for ``sparc3d.nn.accel.self_attention`` and
+``accel.cross_attention``.
 
 Written for Spellcast3D. The transformer's self-attention over all tokens of a prop is the largest part of a
 sampling step at the finer passes, and flash-attn already runs it at the card's fp16 tensor peak (fp32
-accumulation). This kernel follows SageAttention's recipe at the transformer's own head size, 96, without padding
+accumulation); the blocks' cross-attention to the picture's 2917 context rows is a tenth of that and runs the same
+kernel (the queries are the tokens, the keys the context; k and v may have another row count than q). This kernel follows SageAttention's recipe at the transformer's own head size, 96, without padding
 it to 128 (SageAttention's kernels take 64 or 128): q and k quantised to int8 with one scale per token and head
 (k's mean over the tokens subtracted first, which leaves every softmax row unchanged; q carrying the softmax scale
 and log2(e)), the logits from int8 tensor-core products summed exactly in int32, the softmax in exp2, P rounded to
@@ -15,8 +17,9 @@ It changes the numbers (the int8 logits, the fp16 partial sums): a different rou
 the samplers' rounding-only control before an engine turns it on. Usable on CUDA cards from sm_80 (Triton's int8
 mma.sync) with Triton installed; ``install`` runs ``self_check`` first and leaves the hook unset when it fails.
 
-    install(pv_f16=True, device=None) -> bool    the hook set (True) or not (False, the reason in ``state()``)
-    attention(q, k, v, pv_f16=True)               q, k, v [N, H, 96] or [1, N, H, 96] (last dimension contiguous)
+    install(pv_f16=True, device=None) -> bool    the hooks set (True) or not (False, the reason in ``state()``)
+    attention(q, k, v, pv_f16=True)               q [N, H, 96], k and v [L, H, 96] (or with a leading 1; the last
+                                                  dimension contiguous): softmax(q k^T / sqrt(96)) v
 """
 
 from __future__ import annotations
@@ -71,30 +74,31 @@ def _build() -> dict:
         tl.store(S + h.to(tl.int64) * n_rows + rows, amax / 127.0, mask=rmask)
 
     @triton.jit
-    def attn_kernel(Q8, K8, QS, KS, V, O, n, stride_vn, stride_vh, stride_on, stride_oh,
+    def attn_kernel(Q8, K8, QS, KS, V, O, nq, nk, stride_vn, stride_vh, stride_on, stride_oh,
                     PV_F16: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+        # nq query rows attend to nk key rows (nq == nk for self-attention)
         pid_m = tl.program_id(0)
         h = tl.program_id(1).to(tl.int64)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
         ca = tl.arange(0, 64)
         cb = 64 + tl.arange(0, 32)
-        mmask = offs_m < n
-        qbase = Q8 + (h * n + offs_m[:, None]) * 96
+        mmask = offs_m < nq
+        qbase = Q8 + (h * nq + offs_m[:, None]) * 96
         qa = tl.load(qbase + ca[None, :], mask=mmask[:, None], other=0)
         qb = tl.load(qbase + cb[None, :], mask=mmask[:, None], other=0)
-        qs = tl.load(QS + h * n + offs_m, mask=mmask, other=0.0)
+        qs = tl.load(QS + h * nq + offs_m, mask=mmask, other=0.0)
         m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc_a = tl.zeros([BLOCK_M, 64], dtype=tl.float32)
         acc_b = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
-        for start in range(0, n, BLOCK_N):
+        for start in range(0, nk, BLOCK_N):
             kn = start + offs_n
-            nmask = kn < n
-            kbase = K8 + (h * n + kn[None, :]) * 96
+            nmask = kn < nk
+            kbase = K8 + (h * nk + kn[None, :]) * 96
             ka = tl.load(kbase + ca[:, None], mask=nmask[None, :], other=0)
             kb = tl.load(kbase + cb[:, None], mask=nmask[None, :], other=0)
-            ks = tl.load(KS + h * n + kn, mask=nmask, other=0.0)
+            ks = tl.load(KS + h * nk + kn, mask=nmask, other=0.0)
             s = tl.dot(qa, ka, out_dtype=tl.int32)
             s = tl.dot(qb, kb, s, out_dtype=tl.int32)
             qk = s.to(tl.float32) * qs[:, None] * ks[None, :]
@@ -138,31 +142,35 @@ def _quantize(x: torch.Tensor, mult: float = 1.0, mean: torch.Tensor | None = No
 
 
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, pv_f16: bool = True) -> torch.Tensor:
-    """softmax(q k^T / sqrt(96)) v over one sequence; q, k, v fp16 [N, H, 96] or [1, N, H, 96], the last
-    dimension contiguous; the answer in q's shape and dtype."""
+    """softmax(q k^T / sqrt(96)) v over one sequence; q fp16 [N, H, 96], k and v [L, H, 96] (each with a leading 1
+    allowed), the last dimension contiguous; the answer in q's shape and dtype."""
     batched = q.dim() == 4
     if batched:
         q, k, v = q[0], k[0], v[0]
     n, heads, d = q.shape
+    keys = k.shape[0]
     kern = _build()
     km = k.mean(dim=0, dtype=torch.float32)        # summed in float32 inside the kernel, no float32 copy of k
     q8, qs = _quantize(q, mult=d ** -0.5 * LOG2E)
     k8, ks = _quantize(k, mean=km)
     o = torch.empty((n, heads, d), dtype=q.dtype, device=q.device)
     kern["attn"][(kern["cdiv"](n, BLOCK_M), heads)](
-        q8, k8, qs, ks, v, o, n, v.stride(0), v.stride(1), o.stride(0), o.stride(1),
+        q8, k8, qs, ks, v, o, n, keys, v.stride(0), v.stride(1), o.stride(0), o.stride(1),
         PV_F16=pv_f16, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, num_warps=WARPS, num_stages=STAGES)
     return o[None] if batched else o
 
 
-def usable(q: torch.Tensor) -> bool:
-    """Whether ``attention`` takes this call (the self-check passed once on this process's card)."""
+def _rows_fit(x: torch.Tensor, least: int) -> bool:
+    return x.is_cuda and x.dtype == torch.float16 and x.shape[-1] == HEAD_DIM and x.shape[-3] >= least \
+        and x.stride(-1) == 1
+
+
+def usable(q: torch.Tensor, k: torch.Tensor | None = None) -> bool:
+    """Whether ``attention`` takes this call (the self-check passed once on this process's card); ``k`` the keys
+    when they are not the queries (cross-attention: any row count)."""
     return (
-        q.is_cuda
-        and q.dtype == torch.float16
-        and q.shape[-1] == HEAD_DIM
-        and q.shape[-3] >= MIN_TOKENS
-        and q.stride(-1) == 1
+        _rows_fit(q, MIN_TOKENS)
+        and (k is None or _rows_fit(k, 1))
         and not torch.is_grad_enabled()
         and bool(_state["ok"])
     )
@@ -186,6 +194,15 @@ def self_check(device: torch.device) -> tuple[bool, str]:
             rel = float((got - want).norm() / want.norm())
             if not bool(torch.isfinite(got).all()) or not rel <= 0.03:
                 return False, f"answer {rel:.3g} from fp32 attention (pv_f16={pv_f16})"
+        kv = torch.randn((300, 2, 4, HEAD_DIM), device=device, dtype=torch.float16, generator=g)
+        kc, vc = kv.unbind(1)                       # the packed context's views, as the blocks hand them over
+        want = torch.nn.functional.scaled_dot_product_attention(
+            q.float().transpose(0, 1), kc.float().transpose(0, 1), vc.float().transpose(0, 1)).transpose(0, 1)
+        got = attention(q, kc, vc).float()
+        torch.cuda.synchronize(device)
+        rel = float((got - want).norm() / want.norm())
+        if not bool(torch.isfinite(got).all()) or not rel <= 0.03:
+            return False, f"cross-attention answer {rel:.3g} from fp32 attention"
     except Exception as exc:  # noqa: BLE001 - whatever Triton or the card raise: the hook stays unset
         return False, f"{type(exc).__name__}: {str(exc)[:300]}"
     return True, ""
@@ -197,10 +214,10 @@ def state() -> dict:
 
 
 def install(pv_f16: bool = True, device: torch.device | None = None) -> bool:
-    """Set ``accel.self_attention`` to this kernel after ``self_check`` on ``device`` (default: the current
-    card); calls it cannot take (``usable``) decline, and the transformer keeps flash-attn / SDPA for them. A call
-    whose kernel fails (anything but the card's out-of-memory or CUDA errors, which propagate) uninstalls the hook
-    with a warning and declines."""
+    """Set ``accel.self_attention`` and ``accel.cross_attention`` to this kernel after ``self_check`` on ``device``
+    (default: the current card); calls it cannot take (``usable``) decline, and the transformer keeps flash-attn /
+    SDPA for them. A call whose kernel fails (anything but the card's out-of-memory or CUDA errors, which
+    propagate) uninstalls both hooks with a warning and declines."""
     if _state["ok"] is None:
         dev = device or torch.device("cuda", torch.cuda.current_device())
         _state["ok"], _state["why"] = self_check(dev)
@@ -208,7 +225,7 @@ def install(pv_f16: bool = True, device: torch.device | None = None) -> bool:
         return False
 
     def run(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
-        if not usable(q):
+        if not usable(q, None if k is q else k):
             return None
         try:
             return attention(q, k, v, pv_f16=pv_f16)
@@ -217,13 +234,13 @@ def install(pv_f16: bool = True, device: torch.device | None = None) -> bool:
                 raise
             # the kernel's own failure (a Triton compile or launch limit on a new shape): off for good
             _state["ok"], _state["why"] = False, f"{type(exc).__name__}: {str(exc)[:300]}"
-            if accel.self_attention is run:
-                accel.self_attention = None
-            warnings.warn(f"the int8 self-attention failed and is off from now on (flash-attn / SDPA run): "
+            uninstall()
+            warnings.warn(f"the int8 attention failed and is off from now on (flash-attn / SDPA run): "
                           f"{_state['why']}", RuntimeWarning, stacklevel=2)
             return None
 
     accel.self_attention = run
+    accel.cross_attention = run
     return True
 
 
@@ -241,3 +258,4 @@ def _card_failure(exc: BaseException) -> bool:
 def uninstall() -> None:
     """Back to flash-attn / SDPA."""
     accel.self_attention = None
+    accel.cross_attention = None

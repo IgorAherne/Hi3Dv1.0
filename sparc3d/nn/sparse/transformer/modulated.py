@@ -64,8 +64,7 @@ class ModulatedSparseTransformerCrossBlock(nn.Module):
         """The modulated self-attention and its residual: the part that does not see the context."""
         shift_msa, scale_msa, gate_msa = (self.modulation + mod).chunk(6, dim=1)[:3]
         h = self._norm_modulate(x, self.norm1, scale_msa, shift_msa)
-        h = self.self_attn(h) * gate_msa
-        return x + h
+        return self._gated_residual(x, self.self_attn(h), gate_msa)
 
     def context_part(
         self,
@@ -84,7 +83,15 @@ class ModulatedSparseTransformerCrossBlock(nn.Module):
             x = x + (self.cross_attn.zero_context(h, context) if zero_context
                      else self.cross_attn(h, context))
         h = self._norm_modulate(x, self.norm3, scale_mlp, shift_mlp)
-        return x + self.mlp(h) * gate_mlp
+        return self._gated_residual(x, self.mlp(h), gate_mlp)
+
+    @staticmethod
+    def _gated_residual(x: SparseTensor, h: SparseTensor, gate: torch.Tensor) -> SparseTensor:
+        """``x + h * gate`` (``gate`` ``[1, C]``): the eager pair, or one fused kernel with the same bits."""
+        if (accel.fused_for(x.feats) and len(x.layout) == 1 and x.feats.is_contiguous() and h.feats.is_contiguous()
+                and h.feats.dtype == x.feats.dtype and gate.shape[0] == 1):
+            return x.replace(fused.gated_residual(x.feats, h.feats, gate[0].to(x.feats.dtype)))
+        return x + h * gate
 
     @staticmethod
     def _norm_modulate(

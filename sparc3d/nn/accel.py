@@ -23,8 +23,10 @@ Hooks an engine may set (``None``: the built-in path):
 
     self_attention(q, k, v) -> out    the full self-attention of one sequence: q, k, v ``[1, N, H, D]`` (last
                                       dimension contiguous), ``out`` the same shape and dtype, or None to decline
-                                      (flash-attn / SDPA then run). Offered only single-sequence self-attention;
-                                      cross-attention keeps flash-attn / SDPA. The transformer's own candidate:
+                                      (flash-attn / SDPA then run). Offered only single-sequence self-attention.
+    cross_attention(q, k, v) -> out   the same for one sequence's cross-attention: q ``[1, N, H, D]`` the tokens,
+                                      k and v ``[1, L, H, D]`` the context (views of the packed kv). The
+                                      transformer's own candidate for both:
                                       sparc3d.nn.sparse.attention.int8_attention.install().
 """
 
@@ -80,6 +82,7 @@ def fused_for(x: torch.Tensor) -> bool:
 
 
 self_attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+cross_attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 
 ROW_CHUNK = 16384
 """Rows per piece where a row-wise step runs in pieces to bound its float32 temporaries."""

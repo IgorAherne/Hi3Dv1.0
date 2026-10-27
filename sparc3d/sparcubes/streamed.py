@@ -21,7 +21,7 @@ import torch
 
 from sparc3d.models.autoencoders.streamed import lattice_key, plan_pieces, prefetched, take
 from sparc3d.sparcubes.extract import _extractor
-from sparc3d.sparcubes.fill_hole import _boundary_loops, _ear_clip
+from sparc3d.sparcubes.fill_hole import _boundary_loops, clip_loops
 from sparc3d.sparcubes.sparse_cube import CUBE_CORNERS
 from sparc3d.structures.point import Point
 
@@ -289,13 +289,10 @@ def fill_mesh_holes_lean(vertices: torch.Tensor, faces: torch.Tensor, length_thr
     boundary = torch.cat(boundary)
 
     loops = [loop for loop in _boundary_loops(boundary.cpu().numpy().astype(int)) if 3 <= len(loop) <= length_thresh]
-    if not loops:
+    new_faces = clip_loops(vertices.cpu().numpy(), loops)      # one host copy; the loops clipped by length
+    if new_faces is None:
         return faces
-    points = vertices.cpu()           # one copy for every loop: _ear_clip then picks its points on the host
-    new_faces = [_ear_clip(points, loop) for loop in loops]
-    del points
-    appended = torch.from_numpy(np.vstack(new_faces)).long().to(vertices.device)
-    return torch.cat([faces, appended], dim=0)
+    return torch.cat([faces, torch.from_numpy(new_faces).long().to(vertices.device)], dim=0)
 
 
 def _mark(trace: list | None, what: str, device: torch.device) -> None:

@@ -3,8 +3,8 @@
 # Adapted from Microsoft TRELLIS under the MIT License.
 # Modified for SPARC3D: variable-length flash attention only.
 # Modified for Spellcast3D: PyTorch's attention where flash-attn is missing or the card predates sm_80; an
-# engine's self-attention kernel for one sequence (sparc3d.nn.accel.self_attention); the cumulative lengths kept
-# per pass (sparc3d.nn.accel's sync saving).
+# engine's self- and cross-attention kernels for one sequence (sparc3d.nn.accel.self_attention,
+# cross_attention); the cumulative lengths kept per pass (sparc3d.nn.accel's sync saving).
 
 from __future__ import annotations
 
@@ -64,6 +64,12 @@ def sparse_scaled_dot_product_attention(
         output = accel.self_attention(q[None], k[None], v[None])
         if output is not None:
             return query.replace(output.reshape(q.shape))
+    if (kv is not None and accel.ENABLED and accel.cross_attention is not None and len(query_lengths) == 1
+            and kv.shape[0] == 1):
+        k, v = kv[0].unbind(dim=1)          # [L, H, D] views of the packed context, the last dimension contiguous
+        output = accel.cross_attention(query.feats[None], k[None], v[None])
+        if output is not None:
+            return query.replace(output.reshape(query.feats.shape))
     flash_attn = flash_attn_for(query.device)
     if flash_attn is None:
         return query.replace(_sdpa(query.feats, kv, query_lengths))

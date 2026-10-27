@@ -7,6 +7,8 @@ the rotary embedding and the RMS norm. The kernels here do each chain in one rea
     norm_modulate(x, eps, weight, bias, scale1, shift)   LayerNorm32(x) [* weight + bias] [* scale1 + shift]
     rope_rms_(qkv, phases, gamma_q, gamma_k, scale)      in place on the packed qkv [N, 3, H, 96]: q and k
                                                          rotated, then RMS-normalised and scaled
+    gated_residual(x, h, gate)                           x + h * gate, the gate a row: the eager pair's two
+                                                         fp16 roundings, so the same bits, in one read of each
 
 Every value is rounded to fp16 where the eager chain rounds it (after LayerNorm32, after the modulation's product
 and sum, after the rotation, after the RMS norm; by inline PTX, since Triton folds a plain round trip away), and the
@@ -24,6 +26,7 @@ _kernels: dict | None = None
 _state: dict = {"ok": None, "why": ""}
 ROWS = 4            # LayerNorm rows per program
 TOKENS = 32         # rope_rms tokens per program
+FLAT_BLOCK = 2048   # elements per program of the flat elementwise kernels
 
 
 def _build() -> dict:
@@ -97,8 +100,19 @@ def _build() -> dict:
         y = tl.reshape(tl.join(ye, yo), (TOKENS, 128))
         tl.store(base, y.to(tl.float16), mask=m2)
 
-    _kernels = {"norm_mod": norm_mod_kernel, "rope_rms": rope_rms_kernel, "cdiv": triton.cdiv,
-                "p2": triton.next_power_of_2}
+    @triton.jit
+    def gated_residual_kernel(X, H, G, Y, numel, C, BLOCK: tl.constexpr):
+        # y = x + r16(h * g) over the flat tables (every element once, no lane wasted on a row's padding): the
+        # fp16 product rounded as the eager mul stores it, the sum rounded by the store
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+        h = tl.load(H + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(G + offs % C, mask=mask, other=0.0).to(tl.float32)
+        tl.store(Y + offs, (x + r16(h * g)).to(tl.float16), mask=mask)
+
+    _kernels = {"norm_mod": norm_mod_kernel, "rope_rms": rope_rms_kernel, "gated_residual": gated_residual_kernel,
+                "cdiv": triton.cdiv, "p2": triton.next_power_of_2}
     return _kernels
 
 
@@ -130,6 +144,16 @@ def rope_rms_(qkv: torch.Tensor, phases: torch.Tensor, gamma_q: torch.Tensor, ga
     return qkv
 
 
+def gated_residual(x: torch.Tensor, h: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """fp16 [N, C] x + h * gate with ``gate`` an fp16 row [C] (x and h contiguous): the values of ``x + (h * gate)``
+    on fp16 tensors (two roundings), one kernel instead of two."""
+    k = _build()
+    n, c = x.shape
+    y = torch.empty_like(x)
+    k["gated_residual"][(k["cdiv"](n * c, FLAT_BLOCK),)](x, h, gate, y, n * c, c, BLOCK=FLAT_BLOCK, num_warps=4)
+    return y
+
+
 def usable(x: torch.Tensor) -> bool:
     """Whether the fused kernels take this call (fp16 on the card, no autograd, the check passed)."""
     if not (x.is_cuda and x.dtype == torch.float16 and not torch.is_grad_enabled()):
@@ -143,8 +167,9 @@ def usable(x: torch.Tensor) -> bool:
 
 def check(device: torch.device) -> tuple[bool, str]:
     """Every kernel variant the blocks run, once on a random table against the eager ops: within two fp16
-    rounding steps of them (``_close``). norm_modulate without the affine and with the modulation (norm1, norm3), with the
-    affine and without the modulation (norm2); rope_rms_ with q's and k's own gains."""
+    rounding steps of them (``_close``), the gated residual bit for bit. norm_modulate without the affine and with
+    the modulation (norm1, norm3), with the affine and without the modulation (norm2); rope_rms_ with q's and k's
+    own gains."""
     try:
         import torch.nn.functional as F
 
@@ -177,6 +202,10 @@ def check(device: torch.device) -> tuple[bool, str]:
         got = rope_rms_(qkv.clone(), phases, gam_q, gam_k, 96 ** 0.5)
         if not (_close(got[:, 0], want_q) and _close(got[:, 1], want_k) and torch.equal(got[:, 2], v)):
             return False, "rope_rms_ differs from the eager ops by more than two rounding steps"
+        h = torch.randn((37, 2112), device=device, dtype=torch.float16, generator=g)
+        gate = torch.randn((2112,), device=device, dtype=torch.float16, generator=g)
+        if not torch.equal(gated_residual(x, h, gate), x + h * gate):
+            return False, "gated_residual differs from the eager ops"
         torch.cuda.synchronize(device)
     except Exception as exc:  # noqa: BLE001 - whatever Triton or the card raise: the eager ops serve
         return False, f"{type(exc).__name__}: {str(exc)[:300]}"
