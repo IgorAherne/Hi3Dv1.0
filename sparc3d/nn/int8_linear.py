@@ -14,10 +14,15 @@ with one scale per output channel. It changes the numbers - a different rounding
 different sample of the same quality, judged end to end against their own rounding class before an engine turns it
 on. Which layers and how is a policy (POLICIES):
 
-    "rows"    one scale per token on every converted layer (the fastest)
+    "rows"    one scale per token on every converted layer (the default: the GEMMs at 83-88 TOPS on an RTX 3060
+              against the group path's 66, a pass-3 step 2.5 % shorter; judged on the knight's and the boy's
+              pass 3 at the same distances from the reference path as "group")
     "group"   scales per token and 64 input channels on to_qkv and fc1 (the layers that carry the error), fc2's
               input quantised per 128 channels inside fc1's epilogue, per-token scales on the three 2112 -> 2112
               layers (self to_out, cross to_q and to_out)
+
+A block's fused norm may hand a layer its rows quantised already (PREQUANT, ``quant_group``): the fp16 row is
+then never written or read back.
 
 The cross-attention's to_kv (the context, 2917 rows a pass) stays fp16: it is not token-sized. The GEMMs want K and
 N in multiples of 16 and the group a power of two dividing K (2112 = 33 x 64; 8448 = 66 x 128).
@@ -43,7 +48,7 @@ POLICIES: dict[str, dict[str, str]] = {
     "rows": {"qkv": "rows", "out": "rows", "xq": "rows", "xout": "rows", "mlp": "rows"},
     "group": {"qkv": "group", "out": "rows", "xq": "rows", "xout": "rows", "mlp": "group"},
 }
-DEFAULT_POLICY = "group"
+DEFAULT_POLICY = "rows"
 HIDDEN_GROUP = 128
 """fc2's input is quantised per this many channels by fc1's epilogue (the GEMM's BLOCK_N)."""
 
@@ -100,6 +105,31 @@ def _rows(x: torch.Tensor, k: int) -> torch.Tensor:
     return flat if flat.stride(-1) == 1 else flat.contiguous()
 
 
+PREQUANT = "_int8_rows"
+"""The attribute a caller sets on an fp16 input it has quantised already: (int8 [M, K], fp32 scales [M] or
+[M, K // group], group); the layer then reads neither the fp16 values nor quantises again (the fused norm of a
+block writes its rows this way, and the fp16 table it hands over is unwritten)."""
+
+
+def quant_group(layer: nn.Module, x: torch.Tensor) -> int | None:
+    """The group a caller must quantise ``x`` with for ``layer`` to take it pre-quantised (0: one scale per row),
+    or None: not an int8 layer, or one that would run the fp16 fallback on this input."""
+    if isinstance(layer, (Int8Linear, Int8FeedForward)) and _usable(x, layer.in_features):
+        return layer.group
+    return None
+
+
+def _prequantized(x: torch.Tensor, k: int, group: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    pre = getattr(x, PREQUANT, None)
+    if pre is None:
+        return None
+    xq, xs, g = pre
+    if g != group or xq.shape != (x.numel() // k, k):
+        raise ValueError(f"pre-quantised rows for group {g} and shape {tuple(xq.shape)} given to an int8 layer of "
+                         f"group {group} and K = {k}")
+    return xq, xs
+
+
 def _quantized_weight(source: nn.Linear) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     w = source.weight.detach()
     n, k = w.shape
@@ -135,9 +165,12 @@ class Int8Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         k = self.in_features
+        pre = _prequantized(x, k, self.group)
         if not _usable(x, k):
+            if pre is not None:
+                raise RuntimeError("pre-quantised rows given to an int8 layer whose kernels cannot run here")
             return F.linear(x, self.dequantized(), self.bias.to(x.dtype) if self.bias is not None else None)
-        xq, xs = KERNELS.quantize_rows(_rows(x, k), self.group)
+        xq, xs = pre if pre is not None else KERNELS.quantize_rows(_rows(x, k), self.group)
         y = KERNELS.gemm(xq, xs, self.weight_q, self.scale, self.bias, out="fp16", group=self.group,
                          cfg=_cfg(self.group, k))
         return y.view(*x.shape[:-1], self.out_features)
@@ -175,14 +208,17 @@ class Int8FeedForward(nn.Module):
 
     def _forward(self, x: torch.Tensor) -> torch.Tensor:
         k = self.in_features
+        pre = _prequantized(x, k, self.group)
         if not _usable(x, k):
+            if pre is not None:
+                raise RuntimeError("pre-quantised rows given to an int8 layer whose kernels cannot run here")
             w1 = KERNELS.dequantize_rows(self.w1_q, self.w1_s).to(x.dtype) if KERNELS is not None else None
             if w1 is None:
                 raise RuntimeError("the int8 feed-forward has no kernels installed and cannot dequantise")
             w2 = KERNELS.dequantize_rows(self.w2_q, self.w2_s).to(x.dtype)
             h = F.gelu(F.linear(x, w1, self.b1.to(x.dtype) if self.b1 is not None else None), approximate="tanh")
             return F.linear(h, w2, self.b2.to(x.dtype) if self.b2 is not None else None)
-        xq, xs = KERNELS.quantize_rows(_rows(x, k), self.group)
+        xq, xs = pre if pre is not None else KERNELS.quantize_rows(_rows(x, k), self.group)
         if self.group:
             hq, hs = KERNELS.gemm(xq, xs, self.w1_q, self.w1_s, self.b1, gelu=True, out="int8", group=self.group,
                                   cfg=CFG_FC1_INT8)

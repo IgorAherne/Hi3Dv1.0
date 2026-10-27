@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ... import accel, fused
+from ... import accel, fused, int8_linear
 from ...norm import LayerNorm32
 from ..attention import SparseMultiHeadAttention
 from ..basic import SparseTensor
@@ -63,7 +63,7 @@ class ModulatedSparseTransformerCrossBlock(nn.Module):
     def self_attention_part(self, x: SparseTensor, mod: torch.Tensor) -> SparseTensor:
         """The modulated self-attention and its residual: the part that does not see the context."""
         shift_msa, scale_msa, gate_msa = (self.modulation + mod).chunk(6, dim=1)[:3]
-        h = self._norm_modulate(x, self.norm1, scale_msa, shift_msa)
+        h = self._norm_modulate(x, self.norm1, scale_msa, shift_msa, self.self_attn.to_qkv)
         return self._gated_residual(x, self.self_attn(h), gate_msa)
 
     def context_part(
@@ -79,10 +79,10 @@ class ModulatedSparseTransformerCrossBlock(nn.Module):
         if row is not None:
             x = x + row
         else:
-            h = self._norm_modulate(x, self.norm2)
+            h = self._norm_modulate(x, self.norm2, consumer=self.cross_attn.to_q)
             x = x + (self.cross_attn.zero_context(h, context) if zero_context
                      else self.cross_attn(h, context))
-        h = self._norm_modulate(x, self.norm3, scale_mlp, shift_mlp)
+        h = self._norm_modulate(x, self.norm3, scale_mlp, shift_mlp, self.mlp)
         return self._gated_residual(x, self.mlp(h), gate_mlp)
 
     @staticmethod
@@ -99,14 +99,22 @@ class ModulatedSparseTransformerCrossBlock(nn.Module):
         norm: nn.LayerNorm,
         scale: torch.Tensor | None = None,
         shift: torch.Tensor | None = None,
+        consumer: nn.Module | None = None,
     ) -> SparseTensor:
-        """``norm(x)`` [then ``* (1 + scale) + shift``]: the eager ops, or one fused kernel (accel.FUSED)."""
+        """``norm(x)`` [then ``* (1 + scale) + shift``]: the eager ops, or one fused kernel (accel.FUSED). With
+        ``consumer`` an int8 layer that takes the rows (the only reader of the answer), the fused kernel writes
+        the int8 rows it quantises for itself and the fp16 table handed over stays unwritten."""
         if accel.fused_for(x.feats) and len(x.layout) == 1 and x.feats.is_contiguous():
             dtype = x.feats.dtype
-            return x.replace(fused.norm_modulate(
-                x.feats, norm.eps, norm.weight, norm.bias,
-                (1 + scale)[0].to(dtype) if scale is not None else None,
-                shift[0].to(dtype) if shift is not None else None))
+            scale1 = (1 + scale)[0].to(dtype) if scale is not None else None
+            shift1 = shift[0].to(dtype) if shift is not None else None
+            group = int8_linear.quant_group(consumer, x.feats) if consumer is not None else None
+            if group is not None:
+                rows = fused.norm_modulate_quant(x.feats, norm.eps, norm.weight, norm.bias, scale1, shift1, group)
+                feats = torch.empty_like(x.feats)
+                setattr(feats, int8_linear.PREQUANT, (*rows, group))
+                return x.replace(feats)
+            return x.replace(fused.norm_modulate(x.feats, norm.eps, norm.weight, norm.bias, scale1, shift1))
         h = x.replace(norm(x.feats))
         if scale is None:
             return h

@@ -9,6 +9,9 @@ the rotary embedding and the RMS norm. The kernels here do each chain in one rea
                                                          rotated, then RMS-normalised and scaled
     gated_residual(x, h, gate)                           x + h * gate, the gate a row: the eager pair's two
                                                          fp16 roundings, so the same bits, in one read of each
+    norm_modulate_quant(x, eps, ..., group)              norm_modulate's rows written as the int8 GEMMs' input
+                                                         (int8 + one fp32 scale per row, or per `group` channels:
+                                                         int8mm.quantize_rows' bits), the fp16 row never stored
 
 Every value is rounded to fp16 where the eager chain rounds it (after LayerNorm32, after the modulation's product
 and sum, after the rotation, after the RMS norm; by inline PTX, since Triton folds a plain round trip away), and the
@@ -35,6 +38,7 @@ def _build() -> dict:
         return _kernels
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     @triton.jit
     def r16(x):
@@ -72,12 +76,56 @@ def _build() -> dict:
                 tl.store(Y + row.to(tl.int64) * stride_y + cols, y.to(tl.float16), mask=cmask)
 
     @triton.jit
+    def norm_mod_quant_kernel(X, Q, S, W, B, S1, SH, n, C, stride_x, stride_q, stride_s, eps,
+                              AFFINE: tl.constexpr, MODULATE: tl.constexpr, GROUP: tl.constexpr, NG: tl.constexpr,
+                              BLOCK_C: tl.constexpr, ROWS: tl.constexpr):
+        # norm_mod_kernel's rows, each quantised as int8mm's quantize_rows does from the fp16 row it would store:
+        # q = rint(y * (127 / amax)) clamped, the scale amax / 127, per GROUP channels (NG groups)
+        pid = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_C)
+        cmask = cols < C
+        if AFFINE:
+            w = tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32)
+            b = tl.load(B + cols, mask=cmask, other=0.0).to(tl.float32)
+        if MODULATE:
+            s1 = tl.load(S1 + cols, mask=cmask, other=0.0).to(tl.float32)
+            sh = tl.load(SH + cols, mask=cmask, other=0.0).to(tl.float32)
+        for r in range(ROWS):
+            row = pid * ROWS + r
+            if row < n:
+                x = tl.load(X + row.to(tl.int64) * stride_x + cols, mask=cmask, other=0.0).to(tl.float32)
+                mean = tl.sum(x, axis=0) / C
+                xc = tl.where(cmask, x - mean, 0.0)
+                var = tl.sum(xc * xc, axis=0) / C
+                y = xc * tl.math.rsqrt(var + eps)
+                if AFFINE:
+                    y = y * w + b
+                y = r16(y)
+                if MODULATE:
+                    y = r16(y * s1) + sh
+                y = tl.where(cmask, r16(y), 0.0)
+                # NG groups of GROUP channels (one group as wide as the block for a scale per row: the same
+                # code, and with it the same bits as the separate kernels, which the row-wide reduction did not give)
+                y2 = tl.reshape(y, (NG, GROUP))
+                g = tl.arange(0, NG)
+                gmask = g * GROUP < C
+                amax = tl.maximum(tl.max(tl.abs(y2), axis=1), 1e-30)
+                inv = tl.div_rn(tl.full([NG], 127.0, tl.float32), amax)
+                q = tl.minimum(tl.maximum(libdevice.rint(y2 * inv[:, None]), -127.0), 127.0)
+                c2 = g[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+                tl.store(Q + row.to(tl.int64) * stride_q + c2, q.to(tl.int8), mask=c2 < C)
+                tl.store(S + row.to(tl.int64) * stride_s + g, tl.div_rn(amax, tl.full([NG], 127.0, tl.float32)),
+                         mask=gmask)
+
+    @triton.jit
     def rope_rms_kernel(QKV, PH, GQ, GK, n, stride_n, stride_s, stride_h, scale, eps, TOKENS: tl.constexpr):
         # one head of q (axis 2 = 0) or k (1) for TOKENS tokens: the 96 channels loaded contiguously as 128 lanes,
-        # split into the 48 (padded to 64) rotary pairs
-        pid = tl.program_id(0)
-        h = tl.program_id(1)
-        which = tl.program_id(2)
+        # split into the 48 (padded to 64) rotary pairs. The head runs fastest over the grid, so the 2 x H programs
+        # of one token block read its phases while L2 still holds them (once from memory, not 2 x H times)
+        hw = tl.program_id(0)
+        pid = tl.program_id(1)
+        h = hw // 2
+        which = hw % 2
         t = pid * TOKENS + tl.arange(0, TOKENS)
         tmask = t < n
         cols = tl.arange(0, 128)
@@ -111,8 +159,8 @@ def _build() -> dict:
         g = tl.load(G + offs % C, mask=mask, other=0.0).to(tl.float32)
         tl.store(Y + offs, (x + r16(h * g)).to(tl.float16), mask=mask)
 
-    _kernels = {"norm_mod": norm_mod_kernel, "rope_rms": rope_rms_kernel, "gated_residual": gated_residual_kernel,
-                "cdiv": triton.cdiv, "p2": triton.next_power_of_2}
+    _kernels = {"norm_mod": norm_mod_kernel, "norm_mod_quant": norm_mod_quant_kernel, "rope_rms": rope_rms_kernel,
+                "gated_residual": gated_residual_kernel, "cdiv": triton.cdiv, "p2": triton.next_power_of_2}
     return _kernels
 
 
@@ -132,13 +180,34 @@ def norm_modulate(x: torch.Tensor, eps: float, weight: torch.Tensor | None = Non
     return y
 
 
+def norm_modulate_quant(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None,
+                        bias: torch.Tensor | None = None, scale1: torch.Tensor | None = None,
+                        shift: torch.Tensor | None = None, group: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """norm_modulate's rows quantised for the int8 GEMMs: (int8 [N, C], fp32 scales [N] or [N, C // group]), the
+    values int8mm.quantize_rows gives of the fp16 rows norm_modulate would store; ``group`` 0 = one scale per row,
+    else a power of two dividing C."""
+    k = _build()
+    n, c = x.shape
+    if group and (c % group or group & (group - 1)):
+        raise ValueError(f"group {group} must be a power of two dividing C = {c}")
+    q = torch.empty((n, c), dtype=torch.int8, device=x.device)
+    s = torch.empty((n, c // group) if group else (n,), dtype=torch.float32, device=x.device)
+    k["norm_mod_quant"][(k["cdiv"](n, ROWS),)](
+        x, q, s, weight if weight is not None else x, bias if bias is not None else x,
+        scale1 if scale1 is not None else x, shift if shift is not None else x, n, c, x.stride(0), q.stride(0),
+        s.stride(0) if group else 1, float(eps), AFFINE=weight is not None, MODULATE=scale1 is not None,
+        GROUP=group or k["p2"](c), NG=k["p2"](c // group) if group else 1, BLOCK_C=k["p2"](c), ROWS=ROWS,
+        num_warps=8 if c > 2048 else 4)
+    return q, s
+
+
 def rope_rms_(qkv: torch.Tensor, phases: torch.Tensor, gamma_q: torch.Tensor, gamma_k: torch.Tensor,
               scale: float, eps: float = 1e-12) -> torch.Tensor:
     """In place: qkv fp16 [N, 3, H, 96] (contiguous), phases complex64 [N, 48], gammas float32 [H, 96]."""
     k = _build()
     n, _, heads, _ = qkv.shape
     ph = torch.view_as_real(phases.reshape(n, 48)).reshape(n, 96)
-    k["rope_rms"][(k["cdiv"](n, TOKENS), heads, 2)](
+    k["rope_rms"][(heads * 2, k["cdiv"](n, TOKENS))](
         qkv, ph, gamma_q, gamma_k, n, qkv.stride(0), qkv.stride(1), qkv.stride(2), float(scale), float(eps),
         TOKENS=TOKENS, num_warps=4)
     return qkv
@@ -187,6 +256,9 @@ def check(device: torch.device) -> tuple[bool, str]:
         got = norm_modulate(x, 1e-6, weight=w, bias=b)
         if not _close(got, want):
             return False, "norm_modulate (affine) differs from the eager ops by more than two rounding steps"
+        for group, kw in ((0, dict(scale1=s1, shift=sh)), (64, dict(scale1=s1, shift=sh)), (0, dict(weight=w, bias=b))):
+            if not _same_quant(norm_modulate_quant(x, 1e-6, group=group, **kw), norm_modulate(x, 1e-6, **kw), group):
+                return False, f"norm_modulate_quant (group {group}) differs from norm_modulate then quantize_rows"
         qkv = torch.randn((37, 3, 2, 96), device=device, dtype=torch.float16, generator=g)
         ang = torch.rand((37, 48), device=device, generator=g) * 6.28
         phases = torch.polar(torch.ones_like(ang), ang)
@@ -210,6 +282,18 @@ def check(device: torch.device) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001 - whatever Triton or the card raise: the eager ops serve
         return False, f"{type(exc).__name__}: {str(exc)[:300]}"
     return True, ""
+
+
+def _same_quant(got: tuple[torch.Tensor, torch.Tensor], row16: torch.Tensor, group: int) -> bool:
+    """``got`` (int8, scales) equals int8mm.quantize_rows' answer on the fp16 rows bit for bit (as its torch
+    reference: one IEEE division for 127 / amax, round half to even)."""
+    n, c = row16.shape
+    y = row16.float().reshape(n, c // group, group) if group else row16.float()
+    amax = y.abs().amax(dim=-1).clamp_min(1e-30)
+    inv = torch.div(torch.full_like(amax, 127.0), amax)
+    q = torch.round(y * inv.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).reshape(n, c)
+    s = torch.div(amax, torch.full_like(amax, 127.0))
+    return torch.equal(got[0], q) and torch.equal(got[1], s)
 
 
 def _close(got: torch.Tensor, want: torch.Tensor) -> bool:
