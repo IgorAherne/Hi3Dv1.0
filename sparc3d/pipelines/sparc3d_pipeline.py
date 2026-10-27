@@ -428,6 +428,35 @@ class Sparc3DPipeline:
 
         second_order = getattr(self.scheduler, "order", 1) == 2
 
+        # The blocks' context K/V (accel.KV_CACHE) belong to this pass's condition tensor: nothing of an
+        # earlier pass may answer for it, and nothing is kept once the pass is over.
+        accel.clear_kv_caches(transformer)
+        try:
+            sample = self._sample_steps(
+                transformer, sample, condition, negative_condition, timesteps, times, sigmas, second_order,
+                pass_index, num_passes, structure_resolution, num_inference_steps,
+            )
+        finally:
+            accel.clear_kv_caches(transformer)
+
+        mean, std = self._latent_stats(transformer, sample)
+        return sample.replace(sample.feats * std + mean)
+
+    def _sample_steps(
+        self,
+        transformer: Any,
+        sample: Any,
+        condition: torch.Tensor,
+        negative_condition: torch.Tensor,
+        timesteps: torch.Tensor,
+        times: list[float] | None,
+        sigmas: list[float] | None,
+        second_order: bool,
+        pass_index: int,
+        num_passes: int,
+        structure_resolution: int,
+        num_inference_steps: int,
+    ) -> Any:
         for step_index, sigma_hat in enumerate(timesteps):
             velocity = self._guided_velocity(
                 transformer, sample, sigma_hat, condition, negative_condition,
@@ -463,9 +492,7 @@ class Sparc3DPipeline:
                         num_inference_steps=num_inference_steps,
                     )
                 )
-
-        mean, std = self._latent_stats(transformer, sample)
-        return sample.replace(sample.feats * std + mean)
+        return sample
 
     @staticmethod
     def _guided_velocity(

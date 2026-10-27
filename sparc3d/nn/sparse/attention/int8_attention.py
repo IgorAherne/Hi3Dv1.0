@@ -12,6 +12,9 @@ fp16 and multiplied by v in fp16, each 64-key block's product summed in fp16 and
 ("fp16+fp32", as SageAttention's sm_8x kernel; ``pv_f16=False`` sums in fp32). The 96 channels run as a 64- and a
 32-wide piece (Triton's tiles are powers of two). A block's fp16 sum overflows only past |v| ~ 1000; the knight's
 passes 1 and 3 peak at |v| 61 and 43 (17x and 24x below), their block sums at 281 and 233 (230x below fp16's max).
+The full key blocks run without masks (the block past the end alone is masked) and q's scale is folded into the
+softmax's max and exp2 argument instead of multiplying every logit: 3-9 % off a call, the answer within one fp16
+ulp of the straight form's.
 
 It changes the numbers (the int8 logits, the fp16 partial sums): a different rounding, judged end to end against
 the samplers' rounding-only control before an engine turns it on. Usable on CUDA cards from sm_80 (Triton's int8
@@ -74,6 +77,46 @@ def _build() -> dict:
         tl.store(S + h.to(tl.int64) * n_rows + rows, amax / 127.0, mask=rmask)
 
     @triton.jit
+    def key_block(qa, qb, qs, m_i, l_i, acc_a, acc_b, K8, KS, V, h, nk, start, offs_n, ca, cb, stride_vn, stride_vh,
+                  MASK: tl.constexpr, PV_F16: tl.constexpr):
+        # one block of keys for the program's query rows: the int8 logits, the running softmax, P.V. MASK only for
+        # the last block, where the keys run past nk; the full blocks load and compute without masks.
+        kn = start + offs_n
+        nmask = kn < nk
+        kbase = K8 + (h * nk + kn[None, :]) * 96
+        vbase = V + kn[:, None].to(tl.int64) * stride_vn + h * stride_vh
+        if MASK:
+            ka = tl.load(kbase + ca[:, None], mask=nmask[None, :], other=0)
+            kb = tl.load(kbase + cb[:, None], mask=nmask[None, :], other=0)
+            ks = tl.load(KS + h * nk + kn, mask=nmask, other=0.0)
+            va = tl.load(vbase + ca[None, :], mask=nmask[:, None], other=0.0)
+            vb = tl.load(vbase + cb[None, :], mask=nmask[:, None], other=0.0)
+        else:
+            ka = tl.load(kbase + ca[:, None])
+            kb = tl.load(kbase + cb[:, None])
+            ks = tl.load(KS + h * nk + kn)
+            va = tl.load(vbase + ca[None, :])
+            vb = tl.load(vbase + cb[None, :])
+        s = tl.dot(qa, ka, out_dtype=tl.int32)
+        s = tl.dot(qb, kb, s, out_dtype=tl.int32)
+        # the logits with k's scale only; q's (one per row, positive) is folded into the max and exp2's argument
+        t = s.to(tl.float32) * ks[None, :]
+        if MASK:
+            t = tl.where(nmask[None, :], t, float("-inf"))
+        m_new = tl.maximum(m_i, qs * tl.max(t, 1))
+        p = tl.math.exp2(t * qs[:, None] - m_new[:, None])
+        alpha = tl.math.exp2(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        p16 = p.to(tl.float16)
+        if PV_F16:
+            acc_a = acc_a * alpha[:, None] + tl.dot(p16, va, out_dtype=tl.float16).to(tl.float32)
+            acc_b = acc_b * alpha[:, None] + tl.dot(p16, vb, out_dtype=tl.float16).to(tl.float32)
+        else:
+            acc_a = tl.dot(p16, va, acc_a * alpha[:, None])
+            acc_b = tl.dot(p16, vb, acc_b * alpha[:, None])
+        return m_new, l_i, acc_a, acc_b
+
+    @triton.jit
     def attn_kernel(Q8, K8, QS, KS, V, O, nq, nk, stride_vn, stride_vh, stride_on, stride_oh,
                     PV_F16: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         # nq query rows attend to nk key rows (nq == nk for self-attention)
@@ -92,34 +135,13 @@ def _build() -> dict:
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc_a = tl.zeros([BLOCK_M, 64], dtype=tl.float32)
         acc_b = tl.zeros([BLOCK_M, 32], dtype=tl.float32)
-        for start in range(0, nk, BLOCK_N):
-            kn = start + offs_n
-            nmask = kn < nk
-            kbase = K8 + (h * nk + kn[None, :]) * 96
-            ka = tl.load(kbase + ca[:, None], mask=nmask[None, :], other=0)
-            kb = tl.load(kbase + cb[:, None], mask=nmask[None, :], other=0)
-            ks = tl.load(KS + h * nk + kn, mask=nmask, other=0.0)
-            s = tl.dot(qa, ka, out_dtype=tl.int32)
-            s = tl.dot(qb, kb, s, out_dtype=tl.int32)
-            qk = s.to(tl.float32) * qs[:, None] * ks[None, :]
-            qk = tl.where(nmask[None, :], qk, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(qk, 1))
-            p = tl.math.exp2(qk - m_new[:, None])
-            alpha = tl.math.exp2(m_i - m_new)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            acc_a = acc_a * alpha[:, None]
-            acc_b = acc_b * alpha[:, None]
-            vbase = V + kn[:, None].to(tl.int64) * stride_vn + h * stride_vh
-            va = tl.load(vbase + ca[None, :], mask=nmask[:, None], other=0.0)
-            vb = tl.load(vbase + cb[None, :], mask=nmask[:, None], other=0.0)
-            p16 = p.to(tl.float16)
-            if PV_F16:
-                acc_a += tl.dot(p16, va, out_dtype=tl.float16).to(tl.float32)
-                acc_b += tl.dot(p16, vb, out_dtype=tl.float16).to(tl.float32)
-            else:
-                acc_a = tl.dot(p16, va, acc_a)
-                acc_b = tl.dot(p16, vb, acc_b)
-            m_i = m_new
+        full = (nk // BLOCK_N) * BLOCK_N
+        for start in range(0, full, BLOCK_N):
+            m_i, l_i, acc_a, acc_b = key_block(qa, qb, qs, m_i, l_i, acc_a, acc_b, K8, KS, V, h, nk, start, offs_n,
+                                               ca, cb, stride_vn, stride_vh, False, PV_F16)
+        for start in range(full, nk, BLOCK_N):
+            m_i, l_i, acc_a, acc_b = key_block(qa, qb, qs, m_i, l_i, acc_a, acc_b, K8, KS, V, h, nk, start, offs_n,
+                                               ca, cb, stride_vn, stride_vh, True, PV_F16)
         acc_a = acc_a / l_i[:, None]
         acc_b = acc_b / l_i[:, None]
         obase = O + offs_m[:, None].to(tl.int64) * stride_on + h * stride_oh

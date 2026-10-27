@@ -86,6 +86,8 @@ class SparseMultiHeadAttention(nn.Module):
             self.to_kv = nn.Linear(self.ctx_channels, channels * 2, bias=True)
             # the zero condition's output row by token count (None: its rows are not all equal)
             self._zero_rows: dict[tuple, torch.Tensor | None] = {}
+            # the context's projected K/V kept through a pass (accel.KV_CACHE): (its key, the kv tensor)
+            self._kv_cache: tuple[tuple, torch.Tensor] | None = None
         self.to_out = nn.Linear(channels, channels)
 
     @staticmethod
@@ -135,12 +137,27 @@ class SparseMultiHeadAttention(nn.Module):
             query = self._linear(self.to_q, x)
             assert isinstance(query, SparseTensor)
             query = query.reshape(self.num_heads, self.head_dim)
-            kv = self._fused_pre(self._linear(self.to_kv, context), 2)
+            kv = self._context_kv(context)
             output = sparse_scaled_dot_product_attention(query, kv)
         output = output.reshape(-1)
         projected = self._linear(self.to_out, output)
         assert isinstance(projected, SparseTensor)
         return projected
+
+    def _context_kv(self, context: SparseTensor | torch.Tensor) -> SparseTensor | torch.Tensor:
+        """``to_kv`` over the context, laid out for the attention. With ``accel.KV_CACHE`` a dense context's
+        answer is kept and given again while the same tensor comes back (a pass's forwards all carry the one
+        condition): the same bits, one GEMM a block and pass instead of one a forward. The zero condition is
+        not kept (its row is cached by ``zero_context``), nor anything under autograd."""
+        if (isinstance(context, torch.Tensor) and accel.KV_CACHE and accel.on("kv_cache")
+                and not torch.is_grad_enabled() and not accel.is_zero_condition(context)):
+            key = (context.data_ptr(), tuple(context.shape), context.dtype, context.device, self.to_kv)
+            if self._kv_cache is not None and self._kv_cache[0] == key:
+                return self._kv_cache[1]
+            kv = self._fused_pre(self._linear(self.to_kv, context), 2)
+            self._kv_cache = (key, kv)
+            return kv
+        return self._fused_pre(self._linear(self.to_kv, context), 2)
 
     def _attend_out(self, qkv: SparseTensor) -> SparseTensor:
         output = sparse_scaled_dot_product_attention(qkv).reshape(-1)

@@ -56,6 +56,22 @@ class ImageConditioner(nn.Module):
             str(clip_model_id), **load_kwargs
         ).float()
 
+        self._freeze()
+
+    @classmethod
+    def from_encoders(cls, dino: nn.Module, clip: nn.Module) -> "ImageConditioner":
+        """The conditioner around encoders loaded elsewhere (Spellcast3D: its engine's loader reads DINOv2-L's and
+        CLIP-L's vision tower's weights straight onto the card, read ahead), frozen, the buffers on their device.
+        Nothing is read here."""
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        self.dino = dino
+        self.clip = clip
+        self._freeze()
+        return self.to(next(dino.parameters()).device)
+
+    def _freeze(self) -> None:
+        """Freeze both encoders, register the normalisation statistics and go into evaluation mode."""
         for parameter in self.parameters():
             parameter.requires_grad_(False)
 

@@ -48,7 +48,7 @@ ENABLED: bool = _from_env()
 
 OFF: set[str] = set()
 """Items turned off one by one while ENABLED (checks): sync, broadcast, geometry, downsample, rope_cache,
-qkv_inplace, rms_inplace, rope_inplace, gelu_inplace, upsample, zero_row, shared_prefix, host_times."""
+qkv_inplace, rms_inplace, rope_inplace, gelu_inplace, upsample, zero_row, shared_prefix, host_times, kv_cache."""
 
 
 def on(item: str) -> bool:
@@ -83,6 +83,19 @@ def fused_for(x: torch.Tensor) -> bool:
 
 self_attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 cross_attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+KV_CACHE: bool = False
+"""The cross-attention's keys and values of the context (``to_kv`` over its 2917 rows) kept by each block through a
+pass instead of projected again in every forward (the same bits: one GEMM on the same input); 24.6 MB a block,
+591 MB for the transformer's 24, so an engine turns it on per pass where the card has that room
+(sparc3d.pipelines: the caches are cleared when a pass ends). Off: the GEMM runs every forward, as the original."""
+
+
+def clear_kv_caches(transformer: torch.nn.Module) -> None:
+    """Drop the context K/V the blocks' cross-attention kept (``KV_CACHE``)."""
+    for module in transformer.modules():
+        if getattr(module, "_kv_cache", None) is not None:
+            module._kv_cache = None
 
 ROW_CHUNK = 16384
 """Rows per piece where a row-wise step runs in pieces to bound its float32 temporaries."""
