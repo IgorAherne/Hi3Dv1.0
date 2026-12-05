@@ -48,12 +48,14 @@ point, at most 77 decoded points per latent (68-77 measured)."""
 
 
 CONV_SWEEPS = ("resnet1", "resnet2", "upsample", "conv_out")
-PRODUCTS_BYTES_PER_CHANNEL = 8
-PRODUCTS_ROW_BYTES = 232
-"""Card bytes a convolution's piece row holds besides :data:`ROW_BYTES` where the convolutions run spconv's Native
-algorithm with the products on torch.mm (an engine's choice on a card without spconv's GEMM kernels): its fullest
-kernel offset's gathered rows and their product, float32 and at most ``channels_in`` wide each, and the pair table
-(27 offsets of two int32 a row) with the int64 indices of one offset."""
+"""The sweeps whose pieces run convolutions."""
+PRODUCTS_BYTES_PER_CHANNEL = 2 * 4
+"""Card bytes a convolution's piece row holds besides :data:`ROW_BYTES` per input channel where the convolutions
+run spconv's Native algorithm with the products on torch.mm (an engine's choice on a card without spconv's GEMM
+kernels): its fullest kernel offset's gathered row and its product, float32 and at most ``channels_in`` wide each."""
+PRODUCTS_ROW_BYTES = 27 * 2 * 4 + 2 * 8
+"""And per row on those products: the pair table (27 offsets of two int32) and one offset's int64 indices (in and
+out)."""
 
 
 def row_bytes(kind: str, channels_in: int) -> int:
