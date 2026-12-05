@@ -47,6 +47,15 @@ TAIL_BYTES = 170 * 77
 point, at most 77 decoded points per latent (68-77 measured)."""
 
 
+CONV_SWEEPS = ("resnet1", "resnet2", "upsample", "conv_out")
+PRODUCTS_BYTES_PER_CHANNEL = 8
+PRODUCTS_ROW_BYTES = 232
+"""Card bytes a convolution's piece row holds besides :data:`ROW_BYTES` where the convolutions run spconv's Native
+algorithm with the products on torch.mm (an engine's choice on a card without spconv's GEMM kernels): its fullest
+kernel offset's gathered rows and their product, float32 and at most ``channels_in`` wide each, and the pair table
+(27 offsets of two int32 a row) with the int64 indices of one offset."""
+
+
 def row_bytes(kind: str, channels_in: int) -> int:
     """Measured card bytes per piece row of a sweep (the next wider measurement when not measured)."""
     table = ROW_BYTES[kind]
@@ -59,9 +68,11 @@ def row_bytes(kind: str, channels_in: int) -> int:
 
 class BudgetPlan(SlabPlan):
     """Piece sizes and store places decided as the decode goes: what is allocated now, plus what the
-    sweep needs per piece row, stays under the budget."""
+    sweep needs per piece row, stays under the budget. ``products``: the convolutions run on torch.mm products
+    (:data:`PRODUCTS_ROW_BYTES`)."""
 
-    def __init__(self, budget_mib: float, device: torch.device, margin_mib: float = MARGIN_MIB):
+    def __init__(self, budget_mib: float, device: torch.device, margin_mib: float = MARGIN_MIB,
+                 products: bool = False):
         super().__init__()
         if torch.device(device).type != "cuda":
             raise ValueError(f"the streamed decode needs a CUDA device, not {device}")
@@ -70,7 +81,15 @@ class BudgetPlan(SlabPlan):
         self.budget = int(budget_mib * MIB)
         self.margin = int(margin_mib * MIB)
         self.device = device
-        self.release_above = int(0.6 * self.budget)
+        self.products = products
+        self.release_above = self.margin
+
+    def row_cost(self, kind: str, channels_in: int) -> float:
+        """Card bytes a piece row of the sweep holds at its peak."""
+        cost = row_bytes(kind, channels_in) * COST_SAFETY
+        if self.products and kind in CONV_SWEEPS:
+            cost += PRODUCTS_BYTES_PER_CHANNEL * channels_in + PRODUCTS_ROW_BYTES
+        return cost
 
     def free_bytes(self) -> int:
         return self.budget - self.margin - torch.cuda.memory_allocated(self.device)
@@ -89,11 +108,11 @@ class BudgetPlan(SlabPlan):
 
     def slab_rows(self, kind: str, index: int, channels_in: int, host_row_bytes: int = 0,
                   reserve_bytes: int = 0) -> int:
-        per_row = row_bytes(kind, channels_in) * COST_SAFETY + host_row_bytes
+        per_row = self.row_cost(kind, channels_in) + host_row_bytes
         return max(MIN_SLAB_ROWS, int((self.free_bytes() - reserve_bytes) // per_row))
 
     def store_on_card(self, name: str, index: int, nbytes: int, kind: str, channels_in: int) -> bool:
-        reserve = RESERVE_ROWS * (row_bytes(kind, channels_in) * COST_SAFETY)
+        reserve = RESERVE_ROWS * self.row_cost(kind, channels_in)
         return self.free_bytes() - nbytes >= reserve
 
 
@@ -122,7 +141,7 @@ class StreamedMesh:
 
 def decode_and_extract(vae, latents_coords: torch.Tensor, latents_feats: torch.Tensor, structure: int,
                        budget_mib: float = 5000, device: torch.device | str = "cuda",
-                       to_cpu: bool = True, trace: bool = False) -> StreamedMesh:
+                       to_cpu: bool = True, trace: bool = False, products: bool = False) -> StreamedMesh:
     """Decode one pass's latents and extract its mesh, the card's memory kept under ``budget_mib``.
 
     Args:
@@ -136,6 +155,8 @@ def decode_and_extract(vae, latents_coords: torch.Tensor, latents_feats: torch.T
         to_cpu: Return the mesh on the CPU (else it stays on the card).
         trace: Time every sweep and phase and record its card peaks (profiling only: the card is
             synchronized after every sweep and PyTorch's process-wide peak counters are reset).
+        products: The convolutions run spconv's Native algorithm with the products on torch.mm, whose own
+            memory the pieces are sized for (:data:`PRODUCTS_ROW_BYTES`).
 
     Returns:
         :class:`StreamedMesh`; vertices and faces those of the reference's ``_extract_mesh`` up to its own
@@ -147,7 +168,7 @@ def decode_and_extract(vae, latents_coords: torch.Tensor, latents_feats: torch.T
         RuntimeError: The isosurface is empty.
     """
     device = torch.device(device)
-    plan = BudgetPlan(budget_mib, device)
+    plan = BudgetPlan(budget_mib, device, products=products)
     plan.check_floor(int(latents_coords.shape[0]))
     peaks = CardPeaks(device)
     decoder = StreamedDecoder(vae.decoder, plan, device, trace=trace, peaks=peaks)

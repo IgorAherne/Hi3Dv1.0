@@ -706,8 +706,9 @@ class SlabPlan:
     """
 
     release_above = 0
-    """Cached blocks are given back before a sweep or a store once PyTorch reserves more than this many
-    bytes (a fresh block per store and sweep keeps the reserve near what is allocated)."""
+    """Cached blocks are given back before a sweep or a store once PyTorch's cache holds more than this many
+    bytes that nothing uses (a fresh block per store and sweep keeps the reserve near what is allocated: the
+    blocks an earlier sweep left are of other sizes, and a sweep beside them reserves anew)."""
 
     def __init__(self, max_rows: int = 1 << 20, stores_on_card: bool = True):
         self.max_rows, self.stores_on_card = max_rows, stores_on_card
@@ -786,7 +787,8 @@ class StreamedDecoder:
         return store
 
     def _release(self) -> None:
-        if torch.cuda.memory_reserved(self.device) > self.plan.release_above:
+        unused = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+        if unused > self.plan.release_above:
             self.peaks.empty_cache()
 
     def _free(self, store: Store) -> None:
