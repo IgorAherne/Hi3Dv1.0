@@ -82,7 +82,6 @@ class BudgetPlan(SlabPlan):
         self.margin = int(margin_mib * MIB)
         self.device = device
         self.products = products
-        self.release_above = self.margin
 
     def row_cost(self, kind: str, channels_in: int) -> float:
         """Card bytes a piece row of the sweep holds at its peak."""
